@@ -1,7 +1,7 @@
 {
   "name": "card-pack",
   "private": true,
-  "version": "0.4.4",
+  "version": "0.4.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -16,15 +16,15 @@
     "test:webkit": "node scripts/test-webkit.mjs"
   },
   "devDependencies": {
-    "@evenrealities/evenhub-cli": "^0.1.14",
-    "@evenrealities/evenhub-simulator": "^0.9.1",
+    "@evenrealities/evenhub-cli": "^0.2.0",
+    "@evenrealities/evenhub-simulator": "^0.9.5",
     "playwright": "^1.62.1",
     "typescript": "^5.9.3",
     "vite": "^8.0.10",
     "vitest": "^4.1.5"
   },
   "dependencies": {
-    "@evenrealities/even_hub_sdk": "0.0.14",
+    "@evenrealities/even_hub_sdk": "0.0.16",
     "even-card-platform": "file:../even-card-platform"
   }
 }

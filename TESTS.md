@@ -1,6 +1,6 @@
 # TESTS — coverage matrix
 
-Last updated: 2026-09-22 (v0.4.4 — menu e2e via simulator 0.9.x, CLI 0.1.14 version floor; 389 unit + 104 e2e)
+Last updated: 2026-11-03 (v0.4.5 — SDK 0.0.16 / simulator 0.9.5 / CLI 0.2.0, SDK floor guard; 392 unit + 104 e2e)
 
 This is the build gate for Card Pack. Every feature gets a row, every cell
 gets either a test reference, `manual:<reason>`, or `skip:<reason>`. Empty
@@ -194,7 +194,8 @@ Columns dropped as n/a:
 | Gin Rummy reports whether the opponent drew blind or TOOK YOUR DISCARD — the most valuable read in the game, and nothing on screen carried it | unit:ginrummy:oppturn + unit:ginrummy:budget | n/a | n/a | n/a | n/a |
 | Glasses contextual menu declared on the page container and selections routed to the Runtime; invalid entries dropped before send (firmware rejects the whole page on a bad menu) | unit:runtime (platform) + e2e:menu (every game: `context_menu` → `down` → `click` fires `menuItemClickEvent` itemID 2; `context_menu` → `click` returns to `view=launcher`) | e2e:menu (no console errors after selection) | n/a | n/a | n/a |
 | Store listing matches the build: description names every game main.ts registers, tagline states the count, no Solitaire, portal field limits, every cited screenshot exists at 576×288 (the listing said seven games and cited three missing files for months; verified by reintroducing both) | unit:store-listing:6 | unit:store-listing (fails on drift) | n/a | n/a | n/a |
-| Toolchain: simulator 0.9.1 + SDK 0.0.14 | e2e:* (80 checks green) | n/a | n/a | n/a | n/a |
+| Toolchain: simulator 0.9.5 + SDK 0.0.16 + CLI 0.2.0 | e2e:* (104 checks green, 2026-11-03) | n/a | n/a | n/a | n/a |
+| SDK floor: 0.0.14 / 0.0.15 wrap window timers and can re-fire callbacks (fixed 0.0.16). The repeat could not be reproduced in jsdom (a timer test passed on 0.0.14 too, so it was dropped as vacuous); the guard is on the version instead | unit:sdk-floor (pin ≥ 0.0.16, installed = pin, app.json min_sdk_version = installed) | unit:sdk-floor (any of the three drifting fails) | n/a | n/a | manual:hw (only real glasses show a re-fired AI turn) |
 | Hearts self-play: 15 seeded games terminate; 26 points in play every hand; shot moon = 0 shooter / 26 others; scores never fall | unit:hearts:selfplay | n/a | n/a | unit:hearts:selfplay (AI drives all four seats) | n/a |
 | Spades self-play: 12 seeded games terminate despite the −100 bag penalty moving scores backwards; 13 tricks per hand; bags always carry 0..9 | unit:spades:selfplay | n/a | n/a | unit:spades:selfplay (AI drives all four seats) | n/a |
 | Spades AI never bids nil, so the engine's nil scoring is reachable only by a human (that path stays covered by the hand-built deals in unit:spades:nil-*) | unit:spades:selfplay:no-nil (pins current behavior) | n/a | n/a | n/a | n/a |
@@ -339,8 +340,9 @@ Columns dropped as n/a:
 
 ### Compatibility
 - TS strict ✓
-- SDK pinned: `@evenrealities/even_hub_sdk@0.0.12` (exact — a caret on a
-  `0.0.x` version pins anyway, so the range was never granting flexibility)
+- SDK pinned: `@evenrealities/even_hub_sdk@0.0.16` (exact — a caret on a
+  `0.0.x` version pins anyway, so the range was never granting flexibility).
+  `unit:sdk-floor` refuses 0.0.14 / 0.0.15 (timer wrapper re-fires callbacks).
 - iOS WKWebView: `npm run test:webkit` — Playwright/WebKit (the engine family
   WKWebView is built on) at 320 / 390 / 430 px. Asserts no horizontal overflow,
   the `<select>` stays inside the viewport, `<main>` keeps `overflow-x: hidden`,
@@ -350,7 +352,9 @@ Columns dropped as n/a:
   green. Manual trigger — not in `npm test` (needs `npm run dev` + a browser).
 - Android WebView: still not tested (no harness; Chromium-family, and the known
   rejection bugs are WebKit intrinsic-sizing issues)
-- Min app version: 2.0.0; min SDK: 0.0.10 (in app.json)
+- Min app version: 2.2.10; min SDK: 0.0.16 (in app.json; `unit:sdk-floor`
+  keeps `min_sdk_version` equal to the installed SDK, the CLI's `--sdk-ver`
+  derives `min_app_version` from it at pack time)
 
 ### Migration
 - No prior data to migrate (new package_id `com.philtullai.cards`).
@@ -368,7 +372,7 @@ Columns dropped as n/a:
 ### Documentation
 - README current ✓
 - `~/Documents/even-card-platform/STYLE.md` is the load-bearing visual contract ✓
-- `KNOWN_QUIRKS.md`: not created — should land if/when a real-world bug surfaces
+- `KNOWN_QUIRKS.md`: created 2026-11-03 (SDK 0.0.14 / 0.0.15 timer wrapper)
 - `ROADMAP.md`: lives in `Pulse/`; CardPack's plan is in conversation history (Phase A/B/C/D) — should be extracted to `ROADMAP.md` here at some point
 
 ### Regression (closed bugs as permanent tests)
