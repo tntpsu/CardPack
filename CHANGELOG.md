@@ -3,7 +3,7 @@
 ## 0.4.6
 
 - Correct the eight-game roster, keep Solitaire out of the pack, and record the pending G2/R1 swipe-bounce check.
-- Run the SDK-floor and simulator checks in CI. No gameplay changes.
+- Run the SDK-floor and simulator checks in CI. Bound simulator HTTP calls and job time, retain errors on failure, and verify a fresh launcher event after Back to menu. No gameplay changes.
 
 ## Previous releases
 

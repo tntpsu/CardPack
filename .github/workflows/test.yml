@@ -8,6 +8,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,4 +40,4 @@ jobs:
           npm exec -- vitest run tests/sdk-floor.test.ts
           sudo apt-get update
           sudo apt-get install -y xvfb xauth libwebkit2gtk-4.1-0 libasound2t64
-          xvfb-run -a bash scripts/simulator-ci.sh
+          timeout --kill-after=10s 6m xvfb-run -a bash scripts/simulator-ci.sh

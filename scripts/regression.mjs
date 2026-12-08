@@ -19,13 +19,16 @@
 
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { simulatorFetch } from './simulator-http.mjs'
 
 const PORT = 9899
 const SIM_BASE = `http://127.0.0.1:${PORT}`
 const DEV_URL = 'http://localhost:5180'
+const simFetch = (path, options, timeoutMs) => simulatorFetch(SIM_BASE, path, options, timeoutMs)
 const HERE = dirname(fileURLToPath(import.meta.url))
 // Spawn the NATIVE simulator binary directly, not the `.bin` Node wrapper.
 // The wrapper runs the native binary as a child via execFileSync, so killing
@@ -50,8 +53,13 @@ function check(label, condition, detail = '') {
 // ── simulator lifecycle ────────────────────────────────────────────────
 
 async function ping() {
-  const r = await fetch(`${SIM_BASE}/api/ping`).catch(() => null)
-  return !!(r && r.ok)
+  try {
+    const r = await simFetch('/api/ping', undefined, 1000)
+    await r.text()
+    return r.ok
+  } catch {
+    return false
+  }
 }
 
 async function spawnSim() {
@@ -63,47 +71,77 @@ async function spawnSim() {
   if (await ping()) {
     throw new Error(`a simulator is already listening on ${PORT}; stop it (pkill -f evenhub-simulator) - this script spawns its own per game`)
   }
+  const profile = await mkdtemp(join(tmpdir(), 'cardpack-sim-'))
+  const env = process.platform === 'linux'
+    ? { ...process.env, XDG_CONFIG_HOME: join(profile, 'config'), XDG_CACHE_HOME: join(profile, 'cache'), XDG_DATA_HOME: join(profile, 'data') }
+    : process.env
   const child = spawn(SIM_BIN, ['--automation-port', String(PORT), DEV_URL], {
-    stdio: 'ignore',
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
     detached: false,
   })
-  const started = Date.now()
-  while (Date.now() - started < 20_000) {
-    if (await ping()) return child
-    await sleep(400)
+  const session = { child, profile, log: '', exit: null }
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.setEncoding('utf8')
+    stream.on('data', chunk => { session.log = (session.log + chunk).slice(-6000) })
   }
-  throw new Error('simulator did not come up within 20s')
+  child.on('error', error => { session.exit = error.message })
+  child.on('exit', (code, signal) => { session.exit = String(signal ?? code) })
+
+  try {
+    const started = Date.now()
+    while (Date.now() - started < 30_000) {
+      if (session.exit !== null) throw new Error(`simulator exited: ${session.exit}`)
+      if (await ping()) return session
+      await sleep(400)
+    }
+    throw new Error('simulator did not come up within 30s')
+  } catch (err) {
+    if (session.log) console.error(session.log)
+    await killSim(session)
+    throw err
+  }
 }
 
-async function killSim(child) {
-  if (child && !child.killed) {
-    try { child.kill('SIGKILL') } catch { /* already gone */ }
-  }
-  // Wait until the automation port stops answering — guarantees the next
-  // session binds a fresh sim rather than racing a dying one.
-  const t0 = Date.now()
-  while (Date.now() - t0 < 8000) {
-    if (!(await ping())) return
-    await sleep(300)
+async function killSim(session) {
+  const { child, profile } = session
+  try {
+    if (session.exit === null) child.kill('SIGTERM')
+    const deadline = Date.now() + 3000
+    while (session.exit === null && Date.now() < deadline) await sleep(100)
+    if (session.exit === null) child.kill('SIGKILL')
+    const stopDeadline = Date.now() + 5000
+    while (Date.now() < stopDeadline) {
+      if (session.exit !== null && !(await ping())) return
+      await sleep(200)
+    }
+    throw new Error('simulator did not exit and release its automation port')
+  } finally {
+    await rm(profile, { recursive: true, force: true })
   }
 }
 
 // ── automation API ───────────────────────────────────────────────────────
 
 async function input(action) {
-  const r = await fetch(`${SIM_BASE}/api/input`, {
+  const r = await simFetch('/api/input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action }),
   })
+  await r.text()
   if (!r.ok) throw new Error(`/api/input ${action} → ${r.status}`)
 }
 
 async function consoleEntries() {
-  const r = await fetch(`${SIM_BASE}/api/console`).catch(() => null)
-  if (!r || !r.ok) return []
-  const data = await r.json()
-  return data.entries ?? []
+  try {
+    const r = await simFetch('/api/console')
+    if (!r.ok) return []
+    const data = await r.json()
+    return data.entries ?? []
+  } catch {
+    return []
+  }
 }
 
 function stateMessages(entries) {
@@ -112,10 +150,10 @@ function stateMessages(entries) {
     .filter(m => typeof m === 'string' && m.includes('[cardpack:state]'))
 }
 
-async function waitForState(predicate, { timeoutMs = 8000, label } = {}) {
+async function waitForState(predicate, { timeoutMs = 8000, label, afterId = -1 } = {}) {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
-    const msgs = stateMessages(await consoleEntries())
+    const msgs = stateMessages((await consoleEntries()).filter(e => e.id > afterId))
     if (msgs.some(predicate)) return true
     await sleep(200)
   }
@@ -157,10 +195,16 @@ async function realErrors() {
 }
 
 async function glassesShot() {
-  const r = await fetch(`${SIM_BASE}/api/screenshot/glasses`).catch(() => null)
-  if (!r || !r.ok) return { bytes: 0, hash: '' }
-  const buf = Buffer.from(await r.arrayBuffer())
-  return { bytes: buf.byteLength, hash: createHash('sha1').update(buf).digest('hex') }
+  try {
+    const r = await simFetch('/api/screenshot/glasses')
+    if (r.ok) {
+      const buf = Buffer.from(await r.arrayBuffer())
+      return { bytes: buf.byteLength, hash: createHash('sha1').update(buf).digest('hex') }
+    }
+  } catch (err) {
+    console.error(`Simulator screenshot failed: ${err.message}`)
+  }
+  return { bytes: 0, hash: '' }
 }
 
 // ── per-game flow ──────────────────────────────────────────────────────
@@ -203,9 +247,9 @@ async function navigateToFocus(targetId) {
 
 async function runGame(game) {
   console.log(`\n=== ${game.id} ===`)
-  const child = await spawnSim()
+  const session = await spawnSim()
+  const startingFailures = fail
   try {
-    await sleep(6000) // SDK init + bridge connect + handler binding
     // NB: don't clear the console — the app emits state only on CHANGE, so
     // clearing would drop the bootstrap `view=launcher focus=…` marker with
     // nothing to re-emit it. Each session is a fresh process, so the console
@@ -213,9 +257,10 @@ async function runGame(game) {
 
     // 1. Bootstrap to launcher.
     let ok = true
-    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 6000, label: `${game.id}: launcher` }) }
+    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 20_000, label: `${game.id}: launcher` }) }
     catch { ok = false }
     check(`${game.id}: bootstrap → launcher`, ok)
+    if (!ok) return
 
     const launcherShot = await glassesShot()
     check(`${game.id}: launcher screenshot non-blank`, launcherShot.bytes > 1000, `${launcherShot.bytes} bytes`)
@@ -223,11 +268,13 @@ async function runGame(game) {
     // 2. Navigate the launcher cursor to this game and launch it.
     const navOk = await navigateToFocus(game.id)
     check(`${game.id}: launcher cursor reaches focus=${game.id}`, navOk)
+    if (!navOk) return
     await input('click')
     let entered = true
     try { await waitForState(m => m.includes(`view=${game.id}`), { timeoutMs: 4000, label: `${game.id}: enter` }) }
     catch { entered = false }
     check(`${game.id}: tap launches it (view=${game.id})`, entered)
+    if (!entered) return
 
     // 3. Drive the game's core gestures.
     if (game.preWaitMs) await sleep(game.preWaitMs) // let AI bids/plays settle
@@ -302,15 +349,19 @@ async function runGame(game) {
     const menuErrs = await realErrors()
     check(`${game.id}: menu selection raised no console errors`, menuErrs.length === 0,
       menuErrs.length ? menuErrs[0].message.slice(0, 80) : 'clean')
+    const beforeBack = (await consoleEntries()).at(-1)?.id ?? -1
     await input('context_menu'); await sleep(600)
     await input('click'); await sleep(800)
     let backToMenu = true
-    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 4000, label: `${game.id}: back to menu` }) }
+    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 4000, label: `${game.id}: back to menu`, afterId: beforeBack }) }
     catch { backToMenu = false }
     check(`${game.id}: menu "Back to menu" returns to the launcher (view=launcher)`, backToMenu)
+  } catch (err) {
+    if (session.log) console.error(session.log)
+    throw err
   } finally {
-    await killSim(child)
-    await sleep(500)
+    if (fail > startingFailures && session.log) console.error(session.log)
+    await killSim(session)
   }
 }
 
@@ -325,7 +376,7 @@ async function main() {
   console.log('========================================')
 
   // Dev server must be up; the simulator loads it.
-  const devUp = await fetch(DEV_URL).then(r => r.ok).catch(() => false)
+  const devUp = await fetch(DEV_URL, { signal: AbortSignal.timeout(4000) }).then(r => r.ok).catch(() => false)
   if (!devUp) {
     console.error(`Dev server not reachable at ${DEV_URL}. Run: npm run dev`)
     process.exit(1)
