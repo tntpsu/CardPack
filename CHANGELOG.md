@@ -1,0 +1,11 @@
+# Changelog
+
+## 0.4.6
+
+- Correct the eight-game roster, keep Solitaire out of the pack, and record the pending G2/R1 swipe-bounce check.
+- Run the SDK-floor and simulator checks in CI. No gameplay changes.
+
+## Previous releases
+
+See the [v0.4.5 README history](https://github.com/tntpsu/CardPack/blob/5380ca5/README.md)
+for earlier release notes.

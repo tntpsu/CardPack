@@ -1,0 +1,42 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: CardPack
+      - uses: actions/checkout@v4
+        with:
+          repository: tntpsu/even-card-platform
+          ref: 72ba3e4af0abd5b3427545b9c2328e368635b21d
+          path: even-card-platform
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            CardPack/package-lock.json
+            even-card-platform/package-lock.json
+      - run: npm ci --prefix even-card-platform
+      - name: Install, build, and test
+        working-directory: CardPack
+        run: |
+          npm ci
+          npm run build
+          npm test
+          bash scripts/check-quirks.sh
+      - name: SDK floor and simulator
+        working-directory: CardPack
+        run: |
+          npm exec -- vitest run tests/sdk-floor.test.ts
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libwebkit2gtk-4.1-0 libasound2t64
+          xvfb-run -a bash scripts/simulator-ci.sh
