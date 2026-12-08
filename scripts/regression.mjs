@@ -20,6 +20,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -62,13 +63,24 @@ async function ping() {
   }
 }
 
+function portIsOpen() {
+  return new Promise(resolve => {
+    const socket = connect(PORT, '127.0.0.1')
+    const done = open => { socket.destroy(); resolve(open) }
+    socket.setTimeout(1000)
+    socket.once('connect', () => done(true))
+    socket.once('timeout', () => done(true))
+    socket.once('error', () => done(false))
+  })
+}
+
 async function spawnSim() {
   // Refuse to adopt a simulator someone else started. The readiness loop
   // below pings the port, so a pre-launched sim would be silently reused with
   // the previous game still on screen; every launcher check after the first
   // game then fails while the gameplay checks pass, which reads as a product
   // bug. Each game needs its own fresh process.
-  if (await ping()) {
+  if (await portIsOpen()) {
     throw new Error(`a simulator is already listening on ${PORT}; stop it (pkill -f evenhub-simulator) - this script spawns its own per game`)
   }
   const profile = await mkdtemp(join(tmpdir(), 'cardpack-sim-'))
@@ -89,13 +101,15 @@ async function spawnSim() {
   child.on('exit', (code, signal) => { session.exit = String(signal ?? code) })
 
   try {
-    const started = Date.now()
-    while (Date.now() - started < 30_000) {
+    // WebKit/GTK may need to initialize desktop services on a cold Linux runner.
+    const timeoutMs = process.platform === 'linux' ? 75_000 : 30_000
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
       if (session.exit !== null) throw new Error(`simulator exited: ${session.exit}`)
       if (await ping()) return session
       await sleep(400)
     }
-    throw new Error('simulator did not come up within 30s')
+    throw new Error(`simulator did not come up within ${timeoutMs / 1000}s`)
   } catch (err) {
     if (session.log) console.error(session.log)
     await killSim(session)
@@ -112,7 +126,7 @@ async function killSim(session) {
     if (session.exit === null) child.kill('SIGKILL')
     const stopDeadline = Date.now() + 5000
     while (Date.now() < stopDeadline) {
-      if (session.exit !== null && !(await ping())) return
+      if (session.exit !== null && !(await portIsOpen())) return
       await sleep(200)
     }
     throw new Error('simulator did not exit and release its automation port')
@@ -368,7 +382,7 @@ async function runGame(game) {
 async function main() {
   // Abort before any game runs: the readiness loop would otherwise adopt a
   // pre-launched simulator with stale state (see spawnSim).
-  if (await ping()) {
+  if (await portIsOpen()) {
     console.error(`✗ a simulator is already listening on ${PORT}; stop it (pkill -f evenhub-simulator) - this script spawns its own per game`)
     process.exit(2)
   }
