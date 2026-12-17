@@ -2,7 +2,7 @@
 
 Eight classic card games for [Even Realities G2 smart glasses](https://www.evenrealities.com), wrapped in one cohesive product.
 
-> **Status:** v0.4.6. Eight playable games, with SDK 0.0.16 pinned. See [CHANGELOG.md](CHANGELOG.md).
+> **Status:** v0.4.7. Eight playable games, with SDK 0.0.16 pinned. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Games Included
 
