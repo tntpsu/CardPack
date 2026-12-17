@@ -179,6 +179,7 @@ async function bootstrap(): Promise<void> {
     const value = difficultySelect.value
     if (value === 'easy' || value === 'medium' || value === 'hard') {
       localStorage.setItem(DIFFICULTY_STORAGE_KEY, value)
+      runtime.setDifficulty(value)
       runtime.handlePhoneEvent({ kind: 'set-difficulty', payload: value })
     }
   })

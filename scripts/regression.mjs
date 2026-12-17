@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // End-to-end regression for Card Pack via the Even Hub simulator HTTP API.
 // Catches what unit tests can't: bootstrap hangs, gesture-handler binding,
-// render-loop death, per-game launch + play not crashing on real render.
+// render-loop death, per-game launch + full-hand play + scoring/hand-end +
+// next-hand + game-end transitions not crashing or hanging on real render.
 //
-// FULL coverage: every registered game gets its own flow — navigate the
-// launcher to it (deterministically, via the `focus=<id>` state marker),
-// launch it, drive its core gestures, and assert it stayed alive and kept
-// rendering. There is no glasses-gesture path back to the launcher, so each
-// game runs in its own fresh simulator session (this script spawns + kills
-// the simulator itself, one session per game).
+// FULL coverage: every registered game gets its own fresh simulator session —
+// navigate the launcher to it (deterministically, via the 'focus=<id>' state
+// marker), launch it, drive realistic play through a full hand/round to
+// hand-end (and verify double-tap advances to the next hand), verify gesture-
+// spam resilience, and exercise the contextual menu (New game + Back to menu).
+// Crazy Eights additionally plays through to game-end and verifies double-tap
+// returns cleanly to the launcher.
 //
 // Prereq (one terminal):
 //   cd ~/Documents/CardPack && npm run dev       # Vite on http://localhost:5180
@@ -19,18 +21,18 @@
 
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { connect } from 'node:net'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { simulatorFetch } from './simulator-http.mjs'
 
 const PORT = 9899
 const SIM_BASE = `http://127.0.0.1:${PORT}`
 const DEV_URL = 'http://localhost:5180'
+const simFetch = (path, options, timeoutMs) => simulatorFetch(SIM_BASE, path, options, timeoutMs)
 const HERE = dirname(fileURLToPath(import.meta.url))
-// Spawn the NATIVE simulator binary directly, not the `.bin` Node wrapper.
-// The wrapper runs the native binary as a child via execFileSync, so killing
-// the wrapper orphans the real sim — it keeps holding the automation port and
-// later sessions end up talking to a stale instance.
 const SIM_BIN = join(
   HERE, '..', 'node_modules', '@evenrealities',
   `sim-${process.platform}-${process.arch}`, 'bin', 'evenhub-simulator',
@@ -50,60 +52,106 @@ function check(label, condition, detail = '') {
 // ── simulator lifecycle ────────────────────────────────────────────────
 
 async function ping() {
-  const r = await fetch(`${SIM_BASE}/api/ping`).catch(() => null)
-  return !!(r && r.ok)
+  try {
+    const r = await simFetch('/api/ping', undefined, 1000)
+    await r.text()
+    return r.ok
+  } catch {
+    return false
+  }
+}
+
+function portIsOpen() {
+  return new Promise(resolve => {
+    const socket = connect(PORT, '127.0.0.1')
+    const done = open => { socket.destroy(); resolve(open) }
+    socket.setTimeout(1000)
+    socket.once('connect', () => done(true))
+    socket.once('timeout', () => done(true))
+    socket.once('error', () => done(false))
+  })
 }
 
 async function spawnSim() {
-  // Refuse to adopt a simulator someone else started. The readiness loop
-  // below pings the port, so a pre-launched sim would be silently reused with
-  // the previous game still on screen; every launcher check after the first
-  // game then fails while the gameplay checks pass, which reads as a product
-  // bug. Each game needs its own fresh process.
-  if (await ping()) {
+  if (await portIsOpen()) {
     throw new Error(`a simulator is already listening on ${PORT}; stop it (pkill -f evenhub-simulator) - this script spawns its own per game`)
   }
+  const profile = await mkdtemp(join(tmpdir(), 'cardpack-sim-'))
+  const env = process.platform === 'linux'
+    ? { ...process.env, XDG_CONFIG_HOME: join(profile, 'config'), XDG_CACHE_HOME: join(profile, 'cache'), XDG_DATA_HOME: join(profile, 'data') }
+    : process.env
   const child = spawn(SIM_BIN, ['--automation-port', String(PORT), DEV_URL], {
-    stdio: 'ignore',
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
     detached: false,
   })
-  const started = Date.now()
-  while (Date.now() - started < 20_000) {
-    if (await ping()) return child
-    await sleep(400)
+  const session = { child, profile, log: '', exit: null }
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.setEncoding('utf8')
+    stream.on('data', chunk => { session.log = (session.log + chunk).slice(-6000) })
   }
-  throw new Error('simulator did not come up within 20s')
+  child.on('error', error => { session.exit = error.message })
+  child.on('exit', (code, signal) => { session.exit = String(signal ?? code) })
+
+  try {
+    const timeoutMs = process.platform === 'linux' ? 75_000 : 30_000
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (session.exit !== null) throw new Error(`simulator exited: ${session.exit}`)
+      if (await ping()) return session
+      await sleep(400)
+    }
+    throw new Error(`simulator did not come up within ${timeoutMs / 1000}s`)
+  } catch (err) {
+    if (session.log) console.error(session.log)
+    await killSim(session)
+    throw err
+  }
 }
 
-async function killSim(child) {
-  if (child && !child.killed) {
-    try { child.kill('SIGKILL') } catch { /* already gone */ }
-  }
-  // Wait until the automation port stops answering — guarantees the next
-  // session binds a fresh sim rather than racing a dying one.
-  const t0 = Date.now()
-  while (Date.now() - t0 < 8000) {
-    if (!(await ping())) return
-    await sleep(300)
+async function killSim(session) {
+  const { child, profile } = session
+  try {
+    if (session.exit === null) child.kill('SIGTERM')
+    const deadline = Date.now() + 3000
+    while (session.exit === null && Date.now() < deadline) await sleep(100)
+    if (session.exit === null) child.kill('SIGKILL')
+    const stopDeadline = Date.now() + 5000
+    while (Date.now() < stopDeadline) {
+      if (session.exit !== null && !(await portIsOpen())) return
+      await sleep(200)
+    }
+    throw new Error('simulator did not exit and release its automation port')
+  } finally {
+    await rm(profile, { recursive: true, force: true })
   }
 }
 
 // ── automation API ───────────────────────────────────────────────────────
 
 async function input(action) {
-  const r = await fetch(`${SIM_BASE}/api/input`, {
+  const r = await simFetch('/api/input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action }),
   })
+  await r.text()
   if (!r.ok) throw new Error(`/api/input ${action} → ${r.status}`)
 }
 
+async function safeInput(action) {
+  try { await input(action) } catch { /* tolerate rate-limit */ }
+}
+
 async function consoleEntries() {
-  const r = await fetch(`${SIM_BASE}/api/console`).catch(() => null)
-  if (!r || !r.ok) return []
-  const data = await r.json()
-  return data.entries ?? []
+  try {
+    const r = await simFetch('/api/console')
+    if (!r.ok) return []
+    const data = await r.json()
+    return data.entries ?? []
+  } catch {
+    return []
+  }
 }
 
 function stateMessages(entries) {
@@ -112,12 +160,12 @@ function stateMessages(entries) {
     .filter(m => typeof m === 'string' && m.includes('[cardpack:state]'))
 }
 
-async function waitForState(predicate, { timeoutMs = 8000, label } = {}) {
+async function waitForState(predicate, { timeoutMs = 8000, label, afterId = -1 } = {}) {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
-    const msgs = stateMessages(await consoleEntries())
+    const msgs = stateMessages((await consoleEntries()).filter(e => e.id > afterId))
     if (msgs.some(predicate)) return true
-    await sleep(200)
+    await sleep(250)
   }
   throw new Error(`timed out waiting for state: ${label ?? '(unlabeled)'}`)
 }
@@ -131,19 +179,25 @@ async function latestFocus() {
   return null
 }
 
-/** Every `progress=<token>` emitted so far, oldest first.
- *
- *  Comparing only the first and last token is not enough: a game can cycle
- *  back to an identical token (Gin Rummy's draw → discard → draw returns to
- *  the same phase/turn/card-count) and look stationary despite a full round
- *  of play. The whole history is needed to see the movement in between. */
-async function progressHistory() {
+function parseProgressFromEntries(entries, afterId = -1) {
   const out = []
-  for (const m of stateMessages(await consoleEntries())) {
+  for (const m of stateMessages(entries.filter(e => e.id > afterId))) {
     const hit = /progress=(\S+)/.exec(m)
     if (hit) out.push(hit[1])
   }
   return out
+}
+
+function parseProgress(token) {
+  if (!token) return null
+  const m = /^([^:]+):([^:]+):c(\d+):s(-?\d+)$/.exec(token)
+  if (!m) return null
+  return { phase: m[1], turn: m[2], cards: Number(m[3]), score: Number(m[4]), raw: token }
+}
+
+async function latestProgress(afterId = -1) {
+  const hist = parseProgressFromEntries(await consoleEntries(), afterId)
+  return hist.length ? parseProgress(hist[hist.length - 1]) : null
 }
 
 async function realErrors() {
@@ -157,35 +211,129 @@ async function realErrors() {
 }
 
 async function glassesShot() {
-  const r = await fetch(`${SIM_BASE}/api/screenshot/glasses`).catch(() => null)
-  if (!r || !r.ok) return { bytes: 0, hash: '' }
-  const buf = Buffer.from(await r.arrayBuffer())
-  return { bytes: buf.byteLength, hash: createHash('sha1').update(buf).digest('hex') }
+  try {
+    const r = await simFetch('/api/screenshot/glasses')
+    if (r.ok) {
+      const buf = Buffer.from(await r.arrayBuffer())
+      return { bytes: buf.byteLength, hash: createHash('sha1').update(buf).digest('hex') }
+    }
+  } catch (err) {
+    console.error(`Simulator screenshot failed: ${err.message}`)
+  }
+  return { bytes: 0, hash: '' }
 }
 
-// ── per-game flow ──────────────────────────────────────────────────────
+// ── per-game config & full-hand driver ─────────────────────────────────
 
-// Every game runs its core-gesture flow AND the gesture-spam stress pass.
 const GAMES = [
-  { id: 'hearts', gestures: ['down', 'down', 'up', 'double_click', 'down', 'double_click'], spam: true },
-  { id: 'euchre', gestures: ['down', 'double_click', 'up', 'double_click', 'down', 'double_click'], spam: true },
-  { id: 'spades', preWaitMs: 2800, gestures: ['up', 'up', 'double_click', 'down', 'double_click', 'down', 'double_click'], spam: true },
-  { id: 'crazy8', preWaitMs: 1500, gestures: ['down', 'double_click', 'down', 'double_click', 'double_click'], spam: true },
-  { id: 'ginrummy', gestures: ['double_click', 'down', 'down', 'double_click', 'down', 'double_click'], spam: true },
-  // Cribbage: pick 2 cards, swipe to the CONFIRM slot (index 6), commit, then peg.
-  { id: 'cribbage', gestures: ['double_click', 'down', 'double_click', 'down', 'down', 'down', 'down', 'down', 'double_click', 'double_click', 'down', 'double_click'], spam: true },
-  // Oh Hell: confirm your bid, let AI bid, then play.
-  { id: 'ohhell', gestures: ['double_click', 'down', 'down', 'double_click', 'down', 'double_click', 'down', 'double_click'], spam: true },
-  // Bridge: dial through calls + make the seeded call, let the AI auction
-  // settle, then play (declarer may drive own + dummy seats).
-  { id: 'bridge', preWaitMs: 1500, gestures: ['down', 'double_click', 'down', 'down', 'double_click', 'down', 'double_click', 'down', 'double_click'], spam: true },
+  { id: 'hearts', handTimeoutMs: 95_000, spam: true },
+  { id: 'euchre', handTimeoutMs: 55_000, spam: true },
+  { id: 'spades', handTimeoutMs: 100_000, spam: true },
+  { id: 'crazy8', handTimeoutMs: 95_000, fullGameTimeoutMs: 180_000, spam: true },
+  { id: 'ginrummy', handTimeoutMs: 75_000, spam: true },
+  { id: 'cribbage', handTimeoutMs: 55_000, spam: true },
+  { id: 'ohhell', handTimeoutMs: 45_000, spam: true },
+  { id: 'bridge', handTimeoutMs: 110_000, spam: true },
 ]
 
+async function driveToHandEnd(gameId, session, { timeoutMs, afterId = -1 }) {
+  const deadline = Date.now() + timeoutMs
+  const phases = new Set()
+  let lastRaw = null
+  let lastChangeAt = Date.now()
+  let steps = 0
+  let cribDiscarded = false
+  let sameRawClicks = 0
+
+  while (Date.now() < deadline) {
+    if (session.exit !== null) {
+      return { ok: false, terminal: parseProgress(lastRaw), phases: [...phases], steps, exit: session.exit }
+    }
+    const entries = await consoleEntries()
+    const hist = parseProgressFromEntries(entries, afterId)
+    for (const t of hist) {
+      const p = parseProgress(t)
+      if (p) phases.add(p.phase)
+    }
+    const cur = hist.length ? parseProgress(hist[hist.length - 1]) : null
+    if (!cur) { await sleep(300); continue }
+
+    if (cur.raw !== lastRaw) {
+      lastRaw = cur.raw
+      lastChangeAt = Date.now()
+      steps++
+      sameRawClicks = 0
+      if (cur.phase !== 'discard') cribDiscarded = false
+    }
+
+    if (cur.phase === 'hand-end' || cur.phase === 'game-end') {
+      return { ok: true, terminal: cur, phases: [...phases], steps }
+    }
+
+    // Cribbage discard: pick 2 cards (index 0 and index 1), then swipe to
+    // the CONFIRM slot (index 6) and commit.
+    if (gameId === 'cribbage' && cur.phase === 'discard' && !cribDiscarded) {
+      cribDiscarded = true
+      await safeInput('double_click'); await sleep(280)
+      await safeInput('down'); await sleep(220)
+      await safeInput('double_click'); await sleep(280)
+      for (let i = 0; i < 5; i++) { await safeInput('down'); await sleep(180) }
+      await safeInput('double_click'); await sleep(600)
+      continue
+    }
+
+    // Cribbage show: walk non-dealer -> dealer -> crib -> hand-end.
+    if (gameId === 'cribbage' && cur.phase === 'show') {
+      await safeInput('double_click'); await sleep(450)
+      continue
+    }
+
+    // Cribbage pegging: turn field in progressLabel stays static per hand,
+    // so pace inputs at ~450ms to let AI pegging timers fire cleanly.
+    if (gameId === 'cribbage' && cur.phase === 'play') {
+      if (sameRawClicks > 0) { await safeInput('down'); await sleep(220) }
+      await safeInput('double_click')
+      sameRawClicks++
+      await sleep(500)
+      continue
+    }
+
+    // Gin Rummy discard: 'up' from cursor 0 wraps to the KNOCK slot whenever
+    // deadwood <= 10 (or the last card otherwise), exercising knocking naturally.
+    if (gameId === 'ginrummy' && cur.phase === 'discard' && cur.turn === 'S') {
+      await safeInput('up'); await sleep(200)
+      await safeInput('double_click'); await sleep(450)
+      continue
+    }
+
+    const idleMs = Date.now() - lastChangeAt
+    const needsHuman =
+      cur.turn === 'S' ||
+      (gameId === 'bridge' && cur.phase === 'play' && idleMs > 1800) ||
+      idleMs > 3000
+
+    if (!needsHuman) {
+      await sleep(350)
+      continue
+    }
+
+    // On the first attempt at a state, try double-tap directly (games auto-park
+    // the cursor on a legal card / seeded bid). On subsequent attempts at the
+    // same state, step cursor down before double-tapping.
+    if (sameRawClicks > 0) {
+      await safeInput('down')
+      await sleep(180)
+    }
+    await safeInput('double_click')
+    sameRawClicks++
+    await sleep(380)
+  }
+
+  const finalState = await latestProgress(afterId)
+  return { ok: false, terminal: finalState, phases: [...phases], steps }
+}
+
 async function navigateToFocus(targetId) {
-  // Cursor start position depends on persisted last-played; swipe down until
-  // the focus marker reports the target (cursor wraps, so ≤ #games steps).
-  // A swipe sent before the bridge handlers finish binding is dropped, so we
-  // confirm each swipe moved the focus and re-swipe if it didn't.
   let cur = await latestFocus()
   for (let i = 0; i < 10 && cur !== targetId; i++) {
     const prev = cur
@@ -203,19 +351,15 @@ async function navigateToFocus(targetId) {
 
 async function runGame(game) {
   console.log(`\n=== ${game.id} ===`)
-  const child = await spawnSim()
+  const session = await spawnSim()
+  const startingFailures = fail
   try {
-    await sleep(6000) // SDK init + bridge connect + handler binding
-    // NB: don't clear the console — the app emits state only on CHANGE, so
-    // clearing would drop the bootstrap `view=launcher focus=…` marker with
-    // nothing to re-emit it. Each session is a fresh process, so the console
-    // already starts clean.
-
     // 1. Bootstrap to launcher.
     let ok = true
-    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 6000, label: `${game.id}: launcher` }) }
+    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 20_000, label: `${game.id}: launcher` }) }
     catch { ok = false }
     check(`${game.id}: bootstrap → launcher`, ok)
+    if (!ok) return
 
     const launcherShot = await glassesShot()
     check(`${game.id}: launcher screenshot non-blank`, launcherShot.bytes > 1000, `${launcherShot.bytes} bytes`)
@@ -223,62 +367,68 @@ async function runGame(game) {
     // 2. Navigate the launcher cursor to this game and launch it.
     const navOk = await navigateToFocus(game.id)
     check(`${game.id}: launcher cursor reaches focus=${game.id}`, navOk)
+    if (!navOk) return
+    const beforeLaunchId = (await consoleEntries()).at(-1)?.id ?? -1
     await input('click')
     let entered = true
-    try { await waitForState(m => m.includes(`view=${game.id}`), { timeoutMs: 4000, label: `${game.id}: enter` }) }
+    try { await waitForState(m => m.includes(`view=${game.id}`), { timeoutMs: 4000, label: `${game.id}: enter`, afterId: beforeLaunchId }) }
     catch { entered = false }
     check(`${game.id}: tap launches it (view=${game.id})`, entered)
+    if (!entered) return
 
-    // 3. Drive the game's core gestures.
-    if (game.preWaitMs) await sleep(game.preWaitMs) // let AI bids/plays settle
-    const historyAtEntry = await progressHistory()
-    const entryToken = historyAtEntry[historyAtEntry.length - 1] ?? null
-    for (const g of game.gestures) {
-      try { await input(g) } catch { /* tolerate rate-limit */ }
-      await sleep(350)
+    await sleep(400)
+    const midPlayShot = await glassesShot()
+    check(`${game.id}: in-game render differs from launcher`, midPlayShot.bytes > 1000 && midPlayShot.hash !== launcherShot.hash, `${midPlayShot.bytes} bytes`)
+
+    // 3. Play a full hand/round to hand-end (or game-end) with real gestures.
+    const handRes = await driveToHandEnd(game.id, session, { timeoutMs: game.handTimeoutMs, afterId: beforeLaunchId })
+    check(
+      `${game.id}: full hand completes to hand-end/game-end`,
+      handRes.ok,
+      handRes.ok
+        ? `${handRes.phases.join(' → ')} (${handRes.steps} transitions, final ${handRes.terminal.raw})`
+        : `stuck at ${handRes.terminal?.raw ?? 'none'} after [${handRes.phases.join(', ')}]${handRes.exit ? ` (sim exit: ${handRes.exit})` : ''}`,
+    )
+
+    const endShot = await glassesShot()
+    check(`${game.id}: end-of-hand screen renders cleanly`, endShot.bytes > 1000 && endShot.hash !== launcherShot.hash, `${endShot.bytes} bytes`)
+
+    const handErrs = await realErrors()
+    check(`${game.id}: full hand raised no console errors`, handErrs.length === 0,
+      handErrs.length ? handErrs[0].message.slice(0, 80) : 'clean')
+
+    // 4. Advance from hand-end -> next hand (or from game-end -> launcher).
+    if (handRes.ok && handRes.terminal.phase === 'hand-end') {
+      const beforeAdvanceId = (await consoleEntries()).at(-1)?.id ?? -1
+      await safeInput('double_click')
+      let advancedHand = true
+      try {
+        await waitForState(
+          m => m.includes(`view=${game.id}`) && m.includes('progress=') && !m.includes('progress=hand-end:') && !m.includes('progress=game-end:'),
+          { timeoutMs: 5000, label: `${game.id}: next hand`, afterId: beforeAdvanceId },
+        )
+      } catch {
+        advancedHand = false
+      }
+      const nextTok = await latestProgress(beforeAdvanceId)
+      check(`${game.id}: double-tap at hand-end deals next hand`, advancedHand, nextTok?.raw ?? 'no transition')
+    } else if (handRes.ok && handRes.terminal.phase === 'game-end') {
+      const beforeExitId = (await consoleEntries()).at(-1)?.id ?? -1
+      await safeInput('double_click')
+      let returned = true
+      try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 5000, label: `${game.id}: game-end exit`, afterId: beforeExitId }) }
+      catch { returned = false }
+      check(`${game.id}: double-tap at game-end returns to launcher`, returned)
+      await navigateToFocus(game.id)
+      const reId = (await consoleEntries()).at(-1)?.id ?? -1
+      await input('click')
+      await waitForState(m => m.includes(`view=${game.id}`), { timeoutMs: 4000, label: `${game.id}: re-enter`, afterId: reId })
     }
 
-    // 3b. Gameplay must have ADVANCED, not merely rendered. progress= moves
-    // when a bid is taken, a card changes hands, or a score is credited — and
-    // stays put when the cursor merely slides, which a screenshot diff can't
-    // tell apart. Without this, a game whose input handler silently no-ops
-    // still passes every other check in this file.
-    let fresh = (await progressHistory()).slice(historyAtEntry.length)
-    // The scripted gestures above assume the cursor lands on a playable card,
-    // which is deal-dependent: Hearts must open with 2♣, so if South holds it
-    // and the cursor is elsewhere, every double-tap correctly no-ops and the
-    // script never advances. Rather than encode a per-deal gesture list, hunt
-    // for a legal move by stepping the cursor. This keeps the assertion honest
-    // — a game that cannot advance at all still fails — while tolerating the
-    // deal variance the fixed script cannot see.
-    for (let i = 0; i < 20 && !fresh.some(t => t !== entryToken); i++) {
-      try { await input('double_click') } catch { /* tolerate */ }
-      await sleep(250)
-      fresh = (await progressHistory()).slice(historyAtEntry.length)
-      if (fresh.some(t => t !== entryToken)) break
-      try { await input('down') } catch { /* tolerate */ }
-      await sleep(250)
-      fresh = (await progressHistory()).slice(historyAtEntry.length)
-    }
-    const advanced = entryToken !== null && fresh.some(t => t !== entryToken)
-    check(`${game.id}: gameplay advanced during play (progress= moved)`, advanced,
-      fresh.length
-        ? `${entryToken ?? 'none'} → ${fresh[fresh.length - 1]} (${fresh.length} steps)`
-        : `stuck at ${entryToken ?? 'none'}`)
-
-    // 4. Survived: no errors, still rendering, render changed from launcher.
-    const errs = await realErrors()
-    check(`${game.id}: play flow raised no console errors`, errs.length === 0,
-      errs.length ? errs[0].message.slice(0, 80) : 'clean')
-
-    const gameShot = await glassesShot()
-    check(`${game.id}: glasses still rendering after play`, gameShot.bytes > 1000, `${gameShot.bytes} bytes`)
-    check(`${game.id}: in-game render differs from launcher`, gameShot.hash !== launcherShot.hash)
-
-    // 5. Optional gesture-spam stress (one game is enough to cover the cell).
+    // 5. Gesture-spam stress.
     if (game.spam) {
       const spam = ['up', 'down', 'up', 'down', 'click', 'up', 'down', 'click', 'up', 'down']
-      for (const a of spam) { try { await input(a) } catch { /* tolerate */ } }
+      for (const a of spam) { await safeInput(a) }
       await sleep(800)
       const spamErrs = await realErrors()
       check(`${game.id}: gesture spam (10 rapid) does not crash`, spamErrs.length === 0,
@@ -287,11 +437,7 @@ async function runGame(game) {
       check(`${game.id}: still rendering after spam`, afterSpam.bytes > 1000, `${afterSpam.bytes} bytes`)
     }
 
-    // 6. Contextual menu (SDK 0.0.14, simulator 0.9.0+). The platform declares
-    // the same two items in every game, so every game proves the whole path:
-    // open -> move to "New game" -> select fires menuItemClickEvent {itemID:2}
-    // and the game handles it; open again -> "Back to menu" returns to the
-    // launcher. Until 2026-09-22 this was believed to be hardware-only.
+    // 6. Contextual menu: New game + Back to menu.
     const menuT0 = (await consoleEntries()).length
     await input('context_menu'); await sleep(600)
     await input('down'); await sleep(400)
@@ -302,37 +448,76 @@ async function runGame(game) {
     const menuErrs = await realErrors()
     check(`${game.id}: menu selection raised no console errors`, menuErrs.length === 0,
       menuErrs.length ? menuErrs[0].message.slice(0, 80) : 'clean')
-    await input('context_menu'); await sleep(600)
-    await input('click'); await sleep(800)
-    let backToMenu = true
-    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 4000, label: `${game.id}: back to menu` }) }
-    catch { backToMenu = false }
-    check(`${game.id}: menu "Back to menu" returns to the launcher (view=launcher)`, backToMenu)
+
+    // 6b. For Crazy Eights (fast multi-hand game), play all the way to game-end
+    // and verify end-of-game screen + double-tap return to launcher.
+    if (game.fullGameTimeoutMs) {
+      const fullDeadline = Date.now() + game.fullGameTimeoutMs
+      let handsPlayed = 0
+      let reachedGameEnd = false
+      let finalTok = null
+      while (Date.now() < fullDeadline) {
+        const afterId = Math.max(-1, ((await consoleEntries()).at(-1)?.id ?? 0) - 5)
+        const r = await driveToHandEnd(game.id, session, { timeoutMs: Math.min(70_000, fullDeadline - Date.now()), afterId })
+        if (!r.ok) { finalTok = r.terminal; break }
+        handsPlayed++
+        finalTok = r.terminal
+        if (r.terminal.phase === 'game-end') { reachedGameEnd = true; break }
+        await safeInput('double_click')
+        await sleep(500)
+      }
+      check(
+        `${game.id}: full multi-hand game reaches game-end`,
+        reachedGameEnd && (finalTok?.score ?? 0) > 0,
+        `${handsPlayed} hand(s), final ${finalTok?.raw ?? 'none'}`,
+      )
+      const gameEndShot = await glassesShot()
+      check(`${game.id}: game-end screen renders cleanly`, gameEndShot.bytes > 1000 && gameEndShot.hash !== launcherShot.hash, `${gameEndShot.bytes} bytes`)
+      const fullErrs = await realErrors()
+      check(`${game.id}: full game raised no console errors`, fullErrs.length === 0,
+        fullErrs.length ? fullErrs[0].message.slice(0, 80) : 'clean')
+      const beforeEndExit = (await consoleEntries()).at(-1)?.id ?? -1
+      await safeInput('double_click')
+      let exitedGameEnd = true
+      try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 5000, label: `${game.id}: game-end to launcher`, afterId: beforeEndExit }) }
+      catch { exitedGameEnd = false }
+      check(`${game.id}: double-tap at game-end returns to launcher (view=launcher)`, exitedGameEnd)
+    } else {
+      const beforeBack = (await consoleEntries()).at(-1)?.id ?? -1
+      await input('context_menu'); await sleep(600)
+      await input('click'); await sleep(800)
+      let backToMenu = true
+      try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 4000, label: `${game.id}: back to menu`, afterId: beforeBack }) }
+      catch { backToMenu = false }
+      check(`${game.id}: menu "Back to menu" returns to the launcher (view=launcher)`, backToMenu)
+    }
+  } catch (err) {
+    if (session.log) console.error(session.log)
+    throw err
   } finally {
-    await killSim(child)
-    await sleep(500)
+    if (fail > startingFailures && session.log) console.error(session.log)
+    await killSim(session)
   }
 }
 
 async function main() {
-  // Abort before any game runs: the readiness loop would otherwise adopt a
-  // pre-launched simulator with stale state (see spawnSim).
-  if (await ping()) {
+  if (await portIsOpen()) {
     console.error(`✗ a simulator is already listening on ${PORT}; stop it (pkill -f evenhub-simulator) - this script spawns its own per game`)
     process.exit(2)
   }
-  console.log('Card Pack regression — full per-game e2e')
-  console.log('========================================')
+  console.log('Card Pack regression — full per-game e2e (all 8 games through hand-end + game-end)')
+  console.log('==================================================================================')
 
-  // Dev server must be up; the simulator loads it.
-  const devUp = await fetch(DEV_URL).then(r => r.ok).catch(() => false)
+  const devUp = await fetch(DEV_URL, { signal: AbortSignal.timeout(4000) }).then(r => r.ok).catch(() => false)
   if (!devUp) {
     console.error(`Dev server not reachable at ${DEV_URL}. Run: npm run dev`)
     process.exit(1)
   }
   await mkdir(OUT_DIR, { recursive: true })
 
+  const filter = process.env.ONLY_GAMES ? new Set(process.env.ONLY_GAMES.split(',')) : null
   for (const game of GAMES) {
+    if (filter && !filter.has(game.id)) continue
     try { await runGame(game) }
     catch (err) { check(`${game.id}: harness ran without throwing`, false, err.message) }
   }
