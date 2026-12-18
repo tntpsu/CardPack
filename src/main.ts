@@ -8,6 +8,7 @@ import { Runtime, PLATFORM_MENU_ITEMS } from 'even-card-platform'
 import type { GlassesGesture } from 'even-card-platform'
 
 import { connectEvenRuntime, type EvenRuntime } from './even'
+import { routeDoubleTap } from './double-tap'
 import { heartsGame } from './games/hearts'
 import { euchreGame } from './games/euchre'
 import { spadesGame } from './games/spades'
@@ -154,7 +155,9 @@ async function bootstrap(): Promise<void> {
   if (even) {
     // Forward gestures.
     even.onTap(_src => { runtime.handleGesture({ kind: 'tap' }) })
-    even.onDoubleTap(_src => { runtime.handleGesture({ kind: 'double-tap' }) })
+    // Root launcher double-tap → system exit dialog (shutDownPageContainer(1));
+    // in a game, double-tap is forwarded to the game unchanged. See double-tap.ts.
+    even.onDoubleTap(_src => { void routeDoubleTap(runtime, even) })
     even.onSwipe((dir, _src) => {
       runtime.handleGesture({ kind: dir === 'up' ? 'swipe-up' : 'swipe-down' })
     })

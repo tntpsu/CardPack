@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.8
+
+- Fix Even Hub review rejection: double-tap on the root launcher now calls `shutDownPageContainer(1)` to open the system exit-confirmation dialog. Double-tap inside a game is unchanged (play/confirm/advance); after returning to the launcher from any game, double-tap opens the exit dialog.
+- Add unit tests for root/in-game/return-to-root double-tap routing, and simulator e2e checks for the cold-boot root double-tap plus, for each of the eight games, an in-game double-tap (no exit) followed by Back to menu and a root double-tap (exit dialog).
+
 ## 0.4.7
 
 - Fix phone AI difficulty selector so changes apply to newly launched games as well as the active game (runtime.setDifficulty).

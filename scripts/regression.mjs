@@ -500,6 +500,114 @@ async function runGame(game) {
   }
 }
 
+
+// ── root-page double-tap → exit dialog (v0.4.8) ─────────────────────────
+// Even Hub QA: double-tap on the ROOT page must call shutDownPageContainer(1).
+// The app logs "[cardpack:exit] root double-tap → shutDownPageContainer(1)"
+// when it does. Simulator 0.9.5 honours the shutdown: afterwards injected
+// input is dropped, so every exit check is the LAST step of its session.
+
+const EXIT_MARK = '[cardpack:exit] root double-tap'
+
+async function exitMarks() {
+  return (await consoleEntries()).filter(e => typeof e.message === 'string' && e.message.includes(EXIT_MARK)).length
+}
+
+async function latestView() {
+  const msgs = stateMessages(await consoleEntries())
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = /view=(\S+)/.exec(msgs[i])
+    if (m) return m[1]
+  }
+  return null
+}
+
+async function waitForExitMark(before, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if ((await exitMarks()) > before) return true
+    await sleep(200)
+  }
+  return false
+}
+
+/** Double-tap while a game is on screen: must stay in the game, no exit request. */
+async function checkInGameDoubleTapNoExit(gameId) {
+  const before = await exitMarks()
+  await safeInput('double_click')
+  await sleep(1200)
+  const view = await latestView()
+  const marks = await exitMarks()
+  check(`${gameId}: double-tap inside the game does not request the exit dialog`,
+    marks === before && view === gameId, `view=${view}, exit requests=${marks - before}`)
+}
+
+/** Double-tap on the launcher: must request shutDownPageContainer(1). */
+async function checkRootDoubleTapExits(label) {
+  const view = await latestView()
+  const before = await exitMarks()
+  await safeInput('double_click')
+  const exited = await waitForExitMark(before)
+  const errs = await realErrors()
+  check(`${label}: double-tap on the root launcher requests the exit dialog (shutDownPageContainer(1))`,
+    view === 'launcher' && exited && errs.length === 0,
+    `view=${view}, exit requested=${exited}${errs.length ? `, errors=${errs[0].message.slice(0, 60)}` : ''}`)
+}
+
+async function backToMenuViaGlassesMenu(gameId) {
+  const beforeBack = (await consoleEntries()).at(-1)?.id ?? -1
+  await input('context_menu'); await sleep(600)
+  await input('click'); await sleep(800)
+  try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 4000, label: `${gameId}: back to menu`, afterId: beforeBack }); return true }
+  catch { return false }
+}
+
+/** Fresh session: cold boot to the root launcher, double-tap → exit dialog. */
+async function runColdRootExit() {
+  console.log('\n=== root exit: cold boot ===')
+  const session = await spawnSim()
+  try {
+    let ok = true
+    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 20_000, label: 'cold root: launcher' }) }
+    catch { ok = false }
+    check('cold root: bootstrap → launcher', ok)
+    if (ok) await checkRootDoubleTapExits('cold root')
+  } finally {
+    await killSim(session)
+  }
+}
+
+/** Fresh session per game: launch → in-game double-tap (no exit) → glasses
+ *  menu Back to menu → root double-tap (exit dialog). */
+async function runReturnRootExit(game) {
+  console.log(`\n=== root exit after ${game.id} ===`)
+  const session = await spawnSim()
+  try {
+    let ok = true
+    try { await waitForState(m => m.includes('view=launcher'), { timeoutMs: 20_000, label: `${game.id}: launcher` }) }
+    catch { ok = false }
+    const navOk = ok && await navigateToFocus(game.id)
+    if (!navOk) { check(`${game.id}: root-exit session reached the launcher and focused the game`, false); return }
+    const beforeLaunchId = (await consoleEntries()).at(-1)?.id ?? -1
+    await input('click')
+    let entered = true
+    try { await waitForState(m => m.includes(`view=${game.id}`), { timeoutMs: 4000, label: `${game.id}: enter`, afterId: beforeLaunchId }) }
+    catch { entered = false }
+    check(`${game.id}: tap launches it for the root-exit check`, entered)
+    if (!entered) return
+    await sleep(600)
+    await checkInGameDoubleTapNoExit(game.id)
+    if ((await latestView()) !== game.id) return
+    const back = await backToMenuViaGlassesMenu(game.id)
+    check(`${game.id}: menu "Back to menu" returns to the root launcher`, back)
+    if (!back) return
+    await sleep(1000) // menu dismiss swallows a quick double_click (KNOWN_QUIRKS)
+    await checkRootDoubleTapExits(`${game.id}: after returning to root`)
+  } finally {
+    await killSim(session)
+  }
+}
+
 async function main() {
   if (await portIsOpen()) {
     console.error(`✗ a simulator is already listening on ${PORT}; stop it (pkill -f evenhub-simulator) - this script spawns its own per game`)
@@ -516,10 +624,15 @@ async function main() {
   await mkdir(OUT_DIR, { recursive: true })
 
   const filter = process.env.ONLY_GAMES ? new Set(process.env.ONLY_GAMES.split(',')) : null
+  try { await runColdRootExit() }
+  catch (err) { check('cold root: exit harness ran without throwing', false, err.message) }
+
   for (const game of GAMES) {
     if (filter && !filter.has(game.id)) continue
     try { await runGame(game) }
     catch (err) { check(`${game.id}: harness ran without throwing`, false, err.message) }
+    try { await runReturnRootExit(game) }
+    catch (err) { check(`${game.id}: root-exit harness ran without throwing`, false, err.message) }
   }
 
   console.log(`\nResult: ${pass} passed, ${fail} failed`)
